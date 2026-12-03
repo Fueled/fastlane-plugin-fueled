@@ -209,6 +209,11 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
       expect(scan).to be_empty
     end
 
+    it 'collects the position of every nested key and value' do
+      spans = scanner_class.new(@root).send(:yaml_scalar_spans, %(info:\n  Note: "insecure-network:allow"\n  NSAllowsArbitraryLoads: true\n))
+      expect(spans).to eq([[0, 0, 0, 4], [1, 2, 1, 6], [1, 8, 1, 32], [2, 2, 2, 24], [2, 26, 2, 30]])
+    end
+
     it 'ignores the marker in a string whose key is repeated later' do
       write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: "insecure-network:allow"\n      NSAllowsArbitraryLoads: true\n      Note: other\n))
       expect(rules).to eq(['ats-arbitrary-loads'])
