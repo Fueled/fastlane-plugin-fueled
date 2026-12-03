@@ -257,10 +257,22 @@ module Fastlane
         return [] unless yaml_allows_arbitrary_loads?(data)
 
         line = line_of(text, /\bNSAllowsArbitraryLoads\s*:/) || 1
-        uncommented = text.gsub(/(?:^|(?<=\s))#[^\n]*/) { |m| self.class.blank(m) }
-        return [] if allowed?(text.lines, uncommented.lines, line)
+        return [] if yaml_allowed?(text, data, line)
 
         [Finding.new(file: relative, line: line, rule: 'ats-arbitrary-loads', message: ATS_MESSAGE)]
+      end
+
+      # YAML comments are hard to find by hand (quotes, block scalars), so let the parser decide:
+      # the marker is in a comment when removing it doesn't change the parsed data.
+      def yaml_allowed?(text, data, line)
+        lines = text.lines
+        [line - 1, line - 2].any? do |i|
+          next false unless i >= 0 && lines[i].to_s.include?(ALLOW_MARKER)
+
+          without = lines.dup
+          without[i] = without[i].gsub(ALLOW_MARKER, '')
+          parse_yaml(without.join) == data
+        end
       end
 
       # Replaces comments (and string contents unless keep_strings) with spaces.
@@ -387,14 +399,30 @@ module Fastlane
       end
 
       # Offsets covered by each block that starts with `opener`: up to the matching `}` when the
-      # opener ends with `{`, or to the end of the line when it ends with `=` (Kotlin expression body).
+      # opener ends with `{`, or the whole expression when it ends with `=` (Kotlin expression body).
       def self.block_ranges(code, opener)
         code.to_enum(:scan, opener).map do
           match = Regexp.last_match
           start = match.end(0) - 1
-          stop = match[1] == '{' ? matching_brace(code, start) : (code.index("\n", start) || code.length)
+          stop = match[1] == '{' ? matching_brace(code, start) : expression_body_end(code, match.begin(0), start)
           stop && (start...stop)
         end.compact
+      end
+
+      # A Kotlin expression body can go over several lines. It ends before the next non-blank line
+      # that is indented no deeper than the declaration.
+      def self.expression_body_end(code, declaration, start)
+        line_start = (code.rindex("\n", declaration) || -1) + 1
+        indent = code[line_start...declaration][/\A[ \t]*/].length
+        position = code.index("\n", start)
+        while position
+          next_line = position + 1
+          text = code[next_line...(code.index("\n", next_line) || code.length)]
+          return next_line if text.strip != '' && text[/\A[ \t]*/].length <= indent
+
+          position = code.index("\n", next_line)
+        end
+        code.length
       end
 
       def self.blank(string)

@@ -184,6 +184,31 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
       expect(rules).to eq(['ats-arbitrary-loads'])
     end
 
+    it 'ignores the marker after # inside a double-quoted YAML string' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: "value # insecure-network:allow"\n      NSAllowsArbitraryLoads: true\n))
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
+    it 'ignores the marker after # inside a single-quoted YAML string' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: 'value # insecure-network:allow'\n      NSAllowsArbitraryLoads: true\n))
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
+    it 'ignores the marker in a YAML block scalar' do
+      write('project.yml', %(info:\n  properties:\n    Note: |\n      text # insecure-network:allow\n    NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }\n))
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
+    it 'honors the marker in a YAML comment after a value on the line above' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: "x" # local server only. insecure-network:allow\n      NSAllowsArbitraryLoads: true\n))
+      expect(scan).to be_empty
+    end
+
+    it 'honors the marker in a YAML comment on the same line' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      NSAllowsArbitraryLoads: true # local server only. insecure-network:allow\n))
+      expect(scan).to be_empty
+    end
+
     it 'ignores the marker in a plist string' do
       write('App/Info.plist', "<plist><dict>\n<key>NSAppTransportSecurity</key><dict>\n<key>Note</key><string>insecure-network:allow</string>\n<key>NSAllowsArbitraryLoads</key><true/>\n</dict></dict></plist>\n")
       expect(rules).to eq(['ats-arbitrary-loads'])
@@ -616,6 +641,38 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
 
     flags 'a Kotlin expression-body handler', 'app/src/main/kotlin/Web.kt', <<~KOTLIN, 'android-webview-ssl-proceed'
       override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) = handler!!.proceed()
+    KOTLIN
+
+    flags 'a multi-line Kotlin expression body', 'app/src/main/kotlin/Web.kt', <<~KOTLIN, 'android-webview-ssl-proceed', line: 3
+      class Web : WebViewClient() {
+          override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) =
+              handler?.proceed() ?: Unit
+      }
+    KOTLIN
+
+    flags 'a Kotlin expression body with a block', 'app/src/main/kotlin/Web.kt', <<~KOTLIN, 'android-webview-ssl-proceed', line: 4
+      class Web : WebViewClient() {
+          override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) = run {
+              log("ssl error")
+              handler?.proceed()
+          }
+      }
+    KOTLIN
+
+    ignores 'proceed() after a one-line expression-body handler', 'app/src/main/kotlin/Web.kt', <<~KOTLIN
+      class Web : WebViewClient() {
+          override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) = handler!!.cancel()
+
+          fun next(chain: Chain) = chain.proceed()
+      }
+    KOTLIN
+
+    ignores 'proceed() after a multi-line expression-body handler', 'app/src/main/kotlin/Web.kt', <<~KOTLIN
+      class Web : WebViewClient() {
+          override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) =
+              handler!!.cancel()
+      }
+      fun next(chain: Chain) = chain.proceed()
     KOTLIN
 
     flags 'a Java handler with the brace on the next line', 'app/src/main/java/Web.java', <<~JAVA, 'android-webview-ssl-proceed', line: 3
