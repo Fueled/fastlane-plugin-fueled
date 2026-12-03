@@ -174,6 +174,21 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
                 NSAllowsArbitraryLoads: false
     YAML
 
+    it 'honors the marker in a YAML comment' do
+      write('project.yml', "info:\n  properties:\n    NSAppTransportSecurity:\n      # local server only. insecure-network:allow\n      NSAllowsArbitraryLoads: true\n")
+      expect(scan).to be_empty
+    end
+
+    it 'ignores the marker in a YAML string' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: "insecure-network:allow"\n      NSAllowsArbitraryLoads: true\n))
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
+    it 'ignores the marker in a plist string' do
+      write('App/Info.plist', "<plist><dict>\n<key>NSAppTransportSecurity</key><dict>\n<key>Note</key><string>insecure-network:allow</string>\n<key>NSAllowsArbitraryLoads</key><true/>\n</dict></dict></plist>\n")
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
     ignores 'a YAML file without the key', 'codemagic.yaml', "workflows:\n  ios:\n    name: iOS\n"
 
     ignores 'YAML that does not parse', 'broken.yml', "NSAllowsArbitraryLoads: [\n"
@@ -335,6 +350,31 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
       expect(scan).to be_empty
     end
 
+    it 'ignores the marker inside a string on the same line' do
+      write('Sources/Pinning.swift', %(log("insecure-network:allow"); let c = URLCredential(trust: trust)\n))
+      expect(rules).to eq([rule])
+    end
+
+    it 'ignores the marker inside a string on the line above' do
+      write('Sources/Pinning.swift', %(let note = "insecure-network:allow"\nlet c = URLCredential(trust: trust)\n))
+      expect(rules).to eq([rule])
+    end
+
+    it 'ignores the marker inside a multi-line string' do
+      write('Sources/Pinning.swift', %(let note = """\ninsecure-network:allow\n"""; let c = URLCredential(trust: trust)\n))
+      expect(rules).to eq([rule])
+    end
+
+    it 'honors the marker in a block comment' do
+      write('Sources/Pinning.swift', "/* pinned key checked above. insecure-network:allow */ let c = URLCredential(trust: trust)\n")
+      expect(scan).to be_empty
+    end
+
+    it 'honors the marker in a comment even with a string on the line' do
+      write('Sources/Pinning.swift', %(let c = URLCredential(trust: trust) // "why": pinned above, insecure-network:allow\n))
+      expect(scan).to be_empty
+    end
+
     it 'does not let the marker reach two lines down' do
       write('Sources/Pinning.swift', "// insecure-network:allow\n\ncompletionHandler(.useCredential, URLCredential(trust: trust))\n")
       expect(rules).to eq([rule])
@@ -411,6 +451,11 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
 
     ignores 'the test folder', 'test/network_test.dart', "client.badCertificateCallback = (c, h, p) => true;\n"
     ignores 'the integration_test folder', 'integration_test/app_test.dart', "client.badCertificateCallback = (c, h, p) => true;\n"
+
+    it 'ignores the marker in a Dart string' do
+      write('lib/network.dart', "final tag = 'insecure-network:allow';\nclient.badCertificateCallback = (c, h, p) => true;\n")
+      expect(rules).to eq([rule])
+    end
 
     it 'honors the allow marker' do
       write('lib/network.dart', <<~DART)
@@ -537,6 +582,48 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
     KOTLIN
 
     ignores 'proceed() in a file with no SSL error handler', 'app/src/main/kotlin/Flow.kt', "chain.proceed()\n"
+
+    ignores 'proceed() outside the SSL error handler, in the same file', 'app/src/main/kotlin/Web.kt', <<~KOTLIN
+      class Web : WebViewClient() {
+          override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+              handler?.cancel()
+          }
+      }
+      class Logging : Interceptor {
+          override fun intercept(chain: Interceptor.Chain): Response = chain.proceed(chain.request())
+      }
+      fun retry(chain: Interceptor.Chain) { chain.proceed() }
+    KOTLIN
+
+    ignores 'a call to super.onReceivedSslError, with proceed() elsewhere', 'app/src/main/kotlin/Web.kt', <<~KOTLIN
+      fun handle(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+          super.onReceivedSslError(view, handler, error)
+      }
+      fun other(chain: Chain) {
+          chain.proceed()
+      }
+    KOTLIN
+
+    flags 'proceed() nested inside the handler', 'app/src/main/kotlin/Web.kt', <<~KOTLIN, 'android-webview-ssl-proceed', line: 3
+      override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+          if (BuildConfig.FLAVOR == "staging") {
+              handler?.proceed()
+          } else {
+              handler?.cancel()
+          }
+      }
+    KOTLIN
+
+    flags 'a Kotlin expression-body handler', 'app/src/main/kotlin/Web.kt', <<~KOTLIN, 'android-webview-ssl-proceed'
+      override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) = handler!!.proceed()
+    KOTLIN
+
+    flags 'a Java handler with the brace on the next line', 'app/src/main/java/Web.java', <<~JAVA, 'android-webview-ssl-proceed', line: 3
+      public void onReceivedSslError(WebView v, SslErrorHandler handler, SslError e)
+      {
+          handler.proceed();
+      }
+    JAVA
   end
 
   # ---------------------------------------------------------------------------
@@ -598,6 +685,29 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
     it 'flags it in a config that does not parse, using the text' do
       write(file, "<network-security-config>\n<debug-overrides><certificates src=\"user\"/></debug-overrides>\n<base-config><certificates src=\"user\"/>\n")
       expect(scan.map(&:to_h)).to contain_exactly(include(line: 3, rule: rule))
+    end
+
+    it 'ignores the marker in an attribute value' do
+      write(file, <<~XML)
+        <network-security-config>
+            <base-config note="insecure-network:allow">
+                <trust-anchors><certificates src="user" /></trust-anchors>
+            </base-config>
+        </network-security-config>
+      XML
+      expect(rules).to eq([rule])
+    end
+
+    it 'honors the marker in an XML comment' do
+      write(file, <<~XML)
+        <network-security-config>
+            <base-config>
+                <!-- QA builds need it, see ticket. insecure-network:allow -->
+                <trust-anchors><certificates src="user" /></trust-anchors>
+            </base-config>
+        </network-security-config>
+      XML
+      expect(scan).to be_empty
     end
 
     ignores 'user certificates only in debug-overrides', file, <<~XML
@@ -679,7 +789,7 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
 
     it 'scans a large non-ASCII file in linear time' do
       line = "let s = \"é👋\" /* c */ // x\n"
-      write('Sources/Big.swift', "#{(line * 50_000)}let c = URLCredential(trust: t)\n")
+      write('Sources/Big.swift', "#{line * 50_000}let c = URLCredential(trust: t)\n")
       started = Time.now
       expect(scan.map(&:line)).to eq([50_001])
       expect(Time.now - started).to be < 5
