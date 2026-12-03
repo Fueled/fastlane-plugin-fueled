@@ -209,6 +209,26 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
       expect(scan).to be_empty
     end
 
+    it 'ignores the marker in a string whose key is repeated later' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: "insecure-network:allow"\n      NSAllowsArbitraryLoads: true\n      Note: other\n))
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
+    it 'ignores the marker in a block scalar line that looks like a comment' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: |\n        # insecure-network:allow\n      NSAllowsArbitraryLoads: true\n))
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
+    it 'ignores the marker in a key' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      "insecure-network:allow": x\n      NSAllowsArbitraryLoads: true\n))
+      expect(rules).to eq(['ats-arbitrary-loads'])
+    end
+
+    it 'honors the marker in a comment when the same line also has it in a string' do
+      write('project.yml', %(info:\n  properties:\n    NSAppTransportSecurity:\n      Note: "insecure-network:allow" # local only. insecure-network:allow\n      NSAllowsArbitraryLoads: true\n))
+      expect(scan).to be_empty
+    end
+
     it 'ignores the marker in a plist string' do
       write('App/Info.plist', "<plist><dict>\n<key>NSAppTransportSecurity</key><dict>\n<key>Note</key><string>insecure-network:allow</string>\n<key>NSAllowsArbitraryLoads</key><true/>\n</dict></dict></plist>\n")
       expect(rules).to eq(['ats-arbitrary-loads'])
@@ -656,6 +676,30 @@ describe Fastlane::Actions::CheckInsecureNetworkAction do
               log("ssl error")
               handler?.proceed()
           }
+      }
+    KOTLIN
+
+    flags 'a Kotlin expression body continued at the same indentation', 'app/src/main/kotlin/Web.kt', <<~KOTLIN, 'android-webview-ssl-proceed', line: 3
+      class Web : WebViewClient() {
+          override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) =
+          handler!!.proceed()
+      }
+    KOTLIN
+
+    flags 'a Kotlin expression body chained over lines at the same indentation', 'app/src/main/kotlin/Web.kt', <<~KOTLIN, 'android-webview-ssl-proceed', line: 4
+      override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) =
+      handler
+          ?.also { log("ssl") }
+      ?.proceed()
+    KOTLIN
+
+    ignores 'proceed() in an annotated function after an expression-body handler', 'app/src/main/kotlin/Web.kt', <<~KOTLIN
+      class Web : WebViewClient() {
+          override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) =
+              handler!!.cancel()
+
+          @VisibleForTesting
+          internal fun next(chain: Chain) = chain.proceed()
       }
     KOTLIN
 
