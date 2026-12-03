@@ -21,6 +21,7 @@ Fueled specific.
 ## Available Actions
 
 * Common
+    - [check_insecure_network](#user-content-check_insecure_network)
     - [create_github_release](#user-content-create_github_release)
     - [generate_changelog](#user-content-generate_changelog)
     - [is_build_necessary](#user-content-is_build_necessary)
@@ -178,6 +179,46 @@ end
 ```
 
 ## Parameters
+
+#### `check_insecure_network`
+
+Fail when the code turns off TLS certificate checks or App Transport Security. Run it in the PR check lane.
+
+| Key & Env Var | Description | Default Value
+|-----------------|--------------------|---|
+| `path` <br/> `INSECURE_NETWORK_CHECK_PATH` | The folder to scan | `.` |
+| `exclude_dirs` <br/> `INSECURE_NETWORK_CHECK_EXCLUDE_DIRS` | Extra folder names to skip | `[]` |
+
+What it reports:
+
+| Rule | Platform | What |
+|---|---|---|
+| `ats-arbitrary-loads` | iOS | `NSAllowsArbitraryLoads` on, in an Info.plist (XML or binary), XcodeGen `project.yml` or Tuist manifest |
+| `ios-custom-server-trust` | iOS | `URLCredential(trust:)`, `credentialForTrust:`, Alamofire `DisabledTrustEvaluator` |
+| `dart-bad-certificate-callback` | Flutter | Any `badCertificateCallback` or `onBadCertificate` (except `= null`) |
+| `android-custom-trust-manager` | Android | Any custom `checkServerTrusted`, or setting `trustManager` |
+| `android-custom-hostname-verifier` | Android | Any custom `HostnameVerifier`, `ALLOW_ALL_HOSTNAME_VERIFIER`, `NoopHostnameVerifier` |
+| `android-insecure-host` | Android | OkHttp `addInsecureHost` |
+| `android-webview-ssl-proceed` | Android | `proceed()` in `onReceivedSslError` |
+| `android-user-certificates-in-release` | Android | `<certificates src="user">` outside `<debug-overrides>` |
+
+How it reads the code:
+
+- Plists, network security configs and YAML are parsed, not pattern matched.
+- In source files, comments and strings are ignored.
+- Any custom trust code is reported, even one that looks safe: a pattern can't tell a real check from a broken one.
+- Code that never ships is skipped: `#if DEBUG` / `#ifdef DEBUG` blocks, `if (BuildConfig.DEBUG) { }`, `if (kDebugMode) { }` and `if (!kReleaseMode) { }` blocks, `src/debug*`, and test folders (`src/test`, `src/androidTest`, `*Tests`, `test`, `integration_test`).
+- To keep one on purpose (for example real pinning), add a comment with `insecure-network:allow` and the reason, on that line or the line above:
+
+```swift
+// Pinned key checked above. insecure-network:allow
+completionHandler(.useCredential, URLCredential(trust: serverTrust))
+```
+
+```ruby
+check_insecure_network
+check_insecure_network(path: "clients", exclude_dirs: ["Generated"])
+```
 
 #### `create_github_release`
 
