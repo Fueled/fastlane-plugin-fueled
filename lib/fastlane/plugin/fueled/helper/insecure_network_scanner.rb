@@ -257,22 +257,46 @@ module Fastlane
         return [] unless yaml_allows_arbitrary_loads?(data)
 
         line = line_of(text, /\bNSAllowsArbitraryLoads\s*:/) || 1
-        return [] if yaml_allowed?(text, data, line)
+        return [] if yaml_allowed?(text, line)
 
         [Finding.new(file: relative, line: line, rule: 'ats-arbitrary-loads', message: ATS_MESSAGE)]
       end
 
-      # YAML comments are hard to find by hand (quotes, block scalars), so let the parser decide:
-      # the marker is in a comment when removing it doesn't change the parsed data.
-      def yaml_allowed?(text, data, line)
+      # YAML comments are hard to find by hand (quotes, block scalars), so ask the parser where every
+      # scalar (key or value, duplicates included) is: the marker counts only when it's outside all of them.
+      # Without positions (Psych < 3.1, Ruby 2.5) the marker is never honored in YAML.
+      def yaml_allowed?(text, line)
+        spans = yaml_scalar_spans(text)
+        return false if spans.nil?
+
         lines = text.lines
         [line - 1, line - 2].any? do |i|
-          next false unless i >= 0 && lines[i].to_s.include?(ALLOW_MARKER)
+          next false if i.negative?
 
-          without = lines.dup
-          without[i] = without[i].gsub(ALLOW_MARKER, '')
-          parse_yaml(without.join) == data
+          marker_columns(lines[i].to_s).any? do |column|
+            spans.none? { |span| ([i, column] <=> span[0, 2]) >= 0 && ([i, column] <=> span[2, 2]).negative? }
+          end
         end
+      end
+
+      def yaml_scalar_spans(text)
+        return nil unless Gem::Version.new(Psych::VERSION) >= Gem::Version.new('3.1')
+
+        Psych.parse_stream(text).each
+             .select { |node| node.kind_of?(Psych::Nodes::Scalar) }
+             .map { |node| [node.start_line, node.start_column, node.end_line, node.end_column] }
+      rescue StandardError
+        nil
+      end
+
+      def marker_columns(line)
+        columns = []
+        index = line.index(ALLOW_MARKER)
+        while index
+          columns << index
+          index = line.index(ALLOW_MARKER, index + 1)
+        end
+        columns
       end
 
       # Replaces comments (and string contents unless keep_strings) with spaces.
@@ -409,8 +433,12 @@ module Fastlane
         end.compact
       end
 
-      # A Kotlin expression body can go over several lines. It ends before the next non-blank line
-      # that is indented no deeper than the declaration.
+      # Lines that start something new: a declaration, an annotation, or a closing brace.
+      DECLARATION_START = /\A[ \t]*(?:\}|@|(?:(?:private|protected|internal|public|override|open|final|abstract|suspend|inline|operator|infix|tailrec|external|data|sealed|enum|inner|lateinit|const)\s+)*(?:fun|val|var|class|object|interface|init|companion|typealias)\b)/.freeze
+
+      # A Kotlin expression body can go over several lines, even at the declaration's indentation.
+      # It ends before the next line, indented no deeper than the declaration, that starts something new.
+      # When unsure it runs on: a range too long can only add a report, never hide one.
       def self.expression_body_end(code, declaration, start)
         line_start = (code.rindex("\n", declaration) || -1) + 1
         indent = code[line_start...declaration][/\A[ \t]*/].length
@@ -418,7 +446,7 @@ module Fastlane
         while position
           next_line = position + 1
           text = code[next_line...(code.index("\n", next_line) || code.length)]
-          return next_line if text.strip != '' && text[/\A[ \t]*/].length <= indent
+          return next_line if text[/\A[ \t]*/].length <= indent && DECLARATION_START.match?(text)
 
           position = code.index("\n", next_line)
         end
