@@ -35,7 +35,7 @@ module Fastlane
 
       ATS_MESSAGE = 'NSAllowsArbitraryLoads turns off App Transport Security. Allow one domain with NSExceptionDomains instead.'.freeze
 
-      # Checked on source with comments and strings blanked. `requires` must also be in the file.
+      # Checked on source with comments and strings blanked. `within`: only inside blocks that start with it.
       SOURCE_RULES = [
         {
           id: 'ios-custom-server-trust',
@@ -88,7 +88,8 @@ module Fastlane
         {
           id: 'android-webview-ssl-proceed',
           languages: %i[kotlin java],
-          requires: /\bonReceivedSslError\b/,
+          # Only inside the handler: `{ ... }`, or a Kotlin expression body `= ...` up to the end of the line.
+          within: /\bonReceivedSslError\s*\([^)]*\)[^{=;\n]*\s*([{=])/,
           pattern: /\.proceed\s*\(\s*\)/,
           message: 'Calling proceed() in onReceivedSslError loads the page despite a bad certificate. Call cancel().'
         },
@@ -160,17 +161,22 @@ module Fastlane
           true => self.class.blank_comments(text, language, keep_strings: true),
           false => self.class.blank_comments(text, language, keep_strings: false)
         }
+        # Comments blanked, strings kept: the allow marker only counts when it's in a comment.
+        code_lines = stripped[true].lines
         stripped.transform_values! { |t| self.class.blank_debug_code(t, language) }
 
         SOURCE_RULES.each_with_object([]) do |rule, found|
           next unless rule[:languages].include?(language)
 
           code = stripped[rule.fetch(:keep_strings, false)]
-          next if rule[:requires] && !rule[:requires].match?(code)
+          ranges = rule[:within] && self.class.block_ranges(code, rule[:within])
 
           code.to_enum(:scan, rule[:pattern]).each do
-            line = self.class.line_at(code, Regexp.last_match.begin(0))
-            next if allowed?(lines, line)
+            offset = Regexp.last_match.begin(0)
+            next if ranges && ranges.none? { |range| range.cover?(offset) }
+
+            line = self.class.line_at(code, offset)
+            next if allowed?(lines, code_lines, line)
 
             found << Finding.new(file: relative, line: line, rule: rule[:id], message: rule[:message])
           end
@@ -184,21 +190,21 @@ module Fastlane
 
         text = File.binread(path).start_with?('bplist') ? '' : read_text(path)
         line = line_of(text, %r{<key>\s*NSAllowsArbitraryLoads\s*</key>}) || 1
-        return [] if allowed?(text.lines, line)
+        return [] if allowed?(text.lines, self.class.blank_xml_comments(text).lines, line)
 
         [Finding.new(file: relative, line: line, rule: 'ats-arbitrary-loads', message: ATS_MESSAGE)]
       end
 
       # Used only when the plist can't be parsed (e.g. a template with placeholders).
       def scan_plist_text(text, relative)
-        code = text.gsub(/<!--.*?-->/m) { |m| self.class.blank(m) }
+        code = self.class.blank_xml_comments(text)
         pattern = %r{<key>\s*NSAllowsArbitraryLoads\s*</key>\s*(?:<true\s*/>|<string>\s*(?:YES|true|1)\s*</string>|<integer>\s*1\s*</integer>)}i
-        code.to_enum(:scan, pattern).filter_map do
+        code.to_enum(:scan, pattern).map do
           line = self.class.line_at(code, Regexp.last_match.begin(0))
-          next if allowed?(text.lines, line)
+          next if allowed?(text.lines, code.lines, line)
 
           Finding.new(file: relative, line: line, rule: 'ats-arbitrary-loads', message: ATS_MESSAGE)
-        end
+        end.compact
       end
 
       def scan_network_security_config(text, relative)
@@ -214,35 +220,35 @@ module Fastlane
         end
 
         # Elements and their text come in the same order, so the n-th element is the n-th match.
-        code = text.gsub(/<!--.*?-->/m) { |m| self.class.blank(m) }
+        code = self.class.blank_xml_comments(text)
         offsets = code.to_enum(:scan, /<certificates\b[^>]*\bsrc\s*=\s*["']\s*user\s*["']/i).map { Regexp.last_match.begin(0) }
 
-        user_certificates.each_with_index.filter_map do |outside_debug, index|
+        user_certificates.each_with_index.map do |outside_debug, index|
           next unless outside_debug
 
           line = offsets[index] ? self.class.line_at(code, offsets[index]) : 1
-          next if allowed?(text.lines, line)
+          next if allowed?(text.lines, code.lines, line)
 
           Finding.new(
             file: relative, line: line, rule: 'android-user-certificates-in-release',
             message: 'User-installed certificates are trusted outside <debug-overrides>.'
           )
-        end
+        end.compact
       end
 
       # Used only when the XML can't be parsed.
       def scan_network_security_config_text(text, relative)
-        code = text.gsub(/<!--.*?-->/m) { |m| self.class.blank(m) }
-                   .gsub(%r{<debug-overrides\b.*?</debug-overrides>}m) { |m| self.class.blank(m) }
-        code.to_enum(:scan, /<certificates\b[^>]*\bsrc\s*=\s*["']\s*user\s*["']/i).filter_map do
+        uncommented = self.class.blank_xml_comments(text)
+        code = uncommented.gsub(%r{<debug-overrides\b.*?</debug-overrides>}m) { |m| self.class.blank(m) }
+        code.to_enum(:scan, /<certificates\b[^>]*\bsrc\s*=\s*["']\s*user\s*["']/i).map do
           line = self.class.line_at(code, Regexp.last_match.begin(0))
-          next if allowed?(text.lines, line)
+          next if allowed?(text.lines, uncommented.lines, line)
 
           Finding.new(
             file: relative, line: line, rule: 'android-user-certificates-in-release',
             message: 'User-installed certificates are trusted outside <debug-overrides>.'
           )
-        end
+        end.compact
       end
 
       # XcodeGen project.yml: info.properties.NSAppTransportSecurity.NSAllowsArbitraryLoads
@@ -251,7 +257,8 @@ module Fastlane
         return [] unless yaml_allows_arbitrary_loads?(data)
 
         line = line_of(text, /\bNSAllowsArbitraryLoads\s*:/) || 1
-        return [] if allowed?(text.lines, line)
+        uncommented = text.gsub(/(?:^|(?<=\s))#[^\n]*/) { |m| self.class.blank(m) }
+        return [] if allowed?(text.lines, uncommented.lines, line)
 
         [Finding.new(file: relative, line: line, rule: 'ats-arbitrary-loads', message: ATS_MESSAGE)]
       end
@@ -375,6 +382,21 @@ module Fastlane
         nil
       end
 
+      def self.blank_xml_comments(text)
+        text.gsub(/<!--.*?-->/m) { |m| blank(m) }
+      end
+
+      # Offsets covered by each block that starts with `opener`: up to the matching `}` when the
+      # opener ends with `{`, or to the end of the line when it ends with `=` (Kotlin expression body).
+      def self.block_ranges(code, opener)
+        code.to_enum(:scan, opener).map do
+          match = Regexp.last_match
+          start = match.end(0) - 1
+          stop = match[1] == '{' ? matching_brace(code, start) : (code.index("\n", start) || code.length)
+          stop && (start...stop)
+        end.compact
+      end
+
       def self.blank(string)
         string.gsub(/[^\n]/, ' ')
       end
@@ -398,7 +420,12 @@ module Fastlane
       end
 
       def parse_yaml(text)
-        YAML.safe_load(text, aliases: true)
+        # Psych < 3.1 (Ruby 2.5) only takes positional arguments.
+        if Gem::Version.new(Psych::VERSION) >= Gem::Version.new("3.1")
+          YAML.safe_load(text, aliases: true)
+        else
+          YAML.safe_load(text, [], [], true)
+        end
       rescue StandardError
         nil
       end
@@ -432,9 +459,12 @@ module Fastlane
         offset && self.class.line_at(text, offset)
       end
 
-      # The marker, in a comment on the reported line or the line above.
-      def allowed?(lines, line)
-        [line - 1, line - 2].any? { |i| i >= 0 && lines[i]&.include?(ALLOW_MARKER) }
+      # The marker, in a comment on the reported line or the line above. `code_lines` has the comments
+      # blanked, so a marker that is still there is in code or a string, and doesn't count.
+      def allowed?(lines, code_lines, line)
+        [line - 1, line - 2].any? do |i|
+          i >= 0 && lines[i].to_s.include?(ALLOW_MARKER) && !code_lines[i].to_s.include?(ALLOW_MARKER)
+        end
       end
 
       def truthy?(value)
